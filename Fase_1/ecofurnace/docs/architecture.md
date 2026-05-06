@@ -1,0 +1,150 @@
+# Architecture
+
+This document records the design decisions behind the EcoFurnace pipeline. Each
+section is structured as a lightweight **Architecture Decision Record (ADR)**:
+context, decision, and trade-offs.
+
+---
+
+## 1. Medallion layout (Bronze · Silver · Gold)
+
+**Context.** Industrial telemetry is messy: timestamps drift, sensors fail,
+operators forget to log a batch. We need a layout that lets us land raw data
+quickly *and* serve clean KPIs to dashboards without duplicating logic.
+
+**Decision.** Use the medallion architecture popularised by Databricks:
+
+| Layer  | Purpose                                  | Quality contract                                    |
+|--------|------------------------------------------|-----------------------------------------------------|
+| Bronze | append-only raw copy                     | "as-received"; schema enforced, nothing else        |
+| Silver | conformed, validated, joined             | Pandera schemas, surrogate keys, no duplicates      |
+| Gold   | KPI marts for dashboards / BI            | small, denormalised, query-optimised                |
+
+**Trade-offs.** Three layers cost storage, but every layer above bronze is
+*regenerable* in seconds, so the cost is negligible. The win is the clean
+separation between ingestion concerns and analytic concerns.
+
+---
+
+## 2. Parquet + Hive partitions, no Delta / Iceberg
+
+**Context.** We need a columnar storage format that any analytics engine can
+read, without standing up a metastore.
+
+**Decision.** Plain **Parquet** with **Hive-style partitions**
+(`year=2019/month=02/day=18/kiln_id=K-01-ART/*.parquet`), zstd compression.
+
+This is read natively by DuckDB, Polars, pandas (via PyArrow), and Spark:
+
+```python
+import duckdb
+duckdb.sql("SELECT * FROM 'data/bronze/batches/**/*.parquet' LIMIT 5")
+```
+
+**Trade-offs.** No ACID guarantees, no time travel, no concurrent writers.
+Acceptable here because the bronze layer is **rebuilt as a unit**, never
+mutated in place. If the project ever grew to multi-writer scenarios, the
+upgrade path is `pip install deltalake` and one writer-side change — the
+partition layout is identical.
+
+---
+
+## 3. Pandera for Silver validation (Phase 2)
+
+**Decision.** Pandera schemas live alongside silver pipeline modules.
+Each silver table has:
+
+1. A **schema** declaring dtypes, nullability, and value ranges.
+2. A **set of statistical checks** (e.g., temperature within 2 σ of the
+   batch median).
+3. A **mass-conservation check** for the batch ledger:
+   `ac_output_kg + (char_input_kg × burn_off_pct/100) ≈ char_input_kg`.
+
+A failing check writes to a `data_quality/quarantine/` partition rather than
+crashing the pipeline — observability over fragility.
+
+---
+
+## 4. DuckDB as the analytics engine
+
+**Context.** We need a SQL engine for the Gold layer that runs on a laptop,
+in CI, and inside a Streamlit container — no server.
+
+**Decision.** **DuckDB**. It reads the Hive-partitioned parquet directly,
+materialises Gold marts to `data/gold/marts.duckdb`, and powers the
+Streamlit dashboard.
+
+**Why not Spark?** Volume doesn't justify it. A full year of two-kiln
+operation is ~11 MB on disk. DuckDB is single-binary, embeddable, and
+reads parquet at ~GB/s on a laptop.
+
+**Why not BigQuery / Snowflake?** Vendor lock-in, cold-start latency,
+and cost for a project that fits in laptop RAM.
+
+---
+
+## 5. Reproducibility: one seed, all noise
+
+**Context.** Synthetic data is only useful if results are reproducible.
+
+**Decision.** A single seed (`Settings.simulation.seed`, default `20190718`)
+is forked deterministically into per-kiln RNGs. Every stochastic source
+(charge mass jitter, AR(1) sensor drift, lognormal emission noise,
+operator/maintenance assignments) draws from one of these RNGs.
+
+**Test.** `tests/unit/test_kiln_physics.py::test_reproducibility` asserts
+bit-identical trajectories for the same seed.
+
+---
+
+## 6. Configuration: pydantic-settings, env-overridable
+
+**Decision.** All tunables — kiln parameters, simulation horizon, paths —
+live in `src/ecofurnace/config.py` as Pydantic models. Override at runtime
+via env vars:
+
+```bash
+ECOFURNACE_SIMULATION__N_DAYS=7 ecofurnace bronze    # CI smoke test
+ECOFURNACE_BRONZE_DIR=/tmp/bronze ecofurnace bronze  # alt output
+```
+
+**Trade-off.** Env-var overrides for nested fields use `__` as the
+separator, which is non-obvious. Mitigated by `ecofurnace info` echoing
+resolved settings.
+
+---
+
+## 7. Physics module is **pure**
+
+The simulator (`src/ecofurnace/simulation/kiln_physics.py`) takes a
+`KilnConfig` and an `np.random.Generator`, returns a trajectory dataclass.
+No I/O, no globals. This makes it:
+
+* trivially testable (`tests/unit/test_kiln_physics.py`),
+* reusable from notebooks for parameter sweeps,
+* swappable — a real-data ingest just replaces it.
+
+---
+
+## Roadmap
+
+```
+Phase 1 (current) ─ Foundation + Bronze
+     ├─ Project skeleton, packaging, CI, pre-commit
+     ├─ Physics-based simulator (Arrhenius + ODE)
+     └─ Bronze parquet ingest, partitioned, queryable from DuckDB
+
+Phase 2 ─ Silver
+     ├─ Pandera schemas (range, FK, mass-conservation checks)
+     ├─ Star schema (dim_kiln, dim_operator, dim_date, fact_*)
+     └─ Quarantine pattern for failing rows
+
+Phase 3 ─ Gold + Analytics
+     ├─ KPI marts (gold.kpi_kiln_daily, gold.kpi_period_summary, …)
+     ├─ Statistical tests: Welch's t-test, bootstrap CIs on KPI deltas
+     └─ Financial model: monthly cashflow, payback curve
+
+Phase 4 ─ Storytelling
+     ├─ Streamlit dashboard (interactive period filter)
+     └─ Auto-generated executive Word report (python-docx)
+```
